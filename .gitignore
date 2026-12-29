@@ -1,0 +1,5 @@
+.env
+env*.txt
+*.db
+*.bak
+__pycache__/
