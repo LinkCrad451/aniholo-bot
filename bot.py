@@ -11,16 +11,21 @@ from datetime import datetime, timezone
 from html import escape
 
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
 from telegram.constants import ParseMode
-from telegram.error import RetryAfter
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, ContextTypes,
     ConversationHandler, MessageHandler, filters,
 )
 
 # Run a second, separate bot with:  python bot.py .env.dual   (default file: .env)
-load_dotenv(sys.argv[1] if len(sys.argv) > 1 else ".env")
+# FIX: .env ফাইল না থাকলে এখন স্পষ্ট message দেখাবে, আর Docker/hosting-এর
+# environment variable ঢাকা পড়বে না (override=False).
+ENV_FILE = sys.argv[1] if len(sys.argv) > 1 else ".env"
+if os.path.exists(ENV_FILE):
+    load_dotenv(ENV_FILE, override=False)
+else:
+    print(f"[info] {ENV_FILE} not found in {os.getcwd()}, using system environment variables")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_IDS = {
@@ -31,6 +36,12 @@ DB_PATH = os.getenv("DB_PATH", "bot.db")
 # MAIN/POST channel: public channel where posts (poster + info + Download button) are published.
 # Every anime gets its OWN channel (files + quality buttons live there; the user joins it once).
 POST_CHANNEL = os.getenv("POST_CHANNEL", "").strip()          # @mychannel or -100...
+ANIME_LIST_CHANNEL = os.getenv("ANIME_LIST_CHANNEL", "").strip()  # Separate public channel for the auto-updating anime directory
+_m = re.match(r"^https?://t\.me/([A-Za-z0-9_]+)/?$", ANIME_LIST_CHANNEL)
+if _m:  # https://t.me/AniHoloList  ->  @AniHoloList
+    ANIME_LIST_CHANNEL = "@" + _m.group(1)
+# Optional: public link of the Anime List channel (needed only if ANIME_LIST_CHANNEL is a -100... ID)
+ANIME_LIST_URL = os.getenv("ANIME_LIST_URL", "").strip()
 # CATEGORY locks this bot to one type (e.g. "Sub" or "Dual") so it never asks.
 # Leave empty for a bot that handles several types and asks Dub / Sub / Dual each time.
 CATEGORY = os.getenv("CATEGORY", "").strip().lower()
@@ -55,10 +66,6 @@ if STORAGE_CHANNEL.lower() in ("none", "null", "false", "no", "-", "0"):
 JOIN_CHANNEL = os.getenv("JOIN_CHANNEL", "").strip()
 JOIN_URL = os.getenv("JOIN_URL", "").strip()
 BACKUP_URL = os.getenv("BACKUP_URL", "").strip()              # link shown as 💾 Backup button
-# PRIVATE channel (-100...) for database backups and a copy of every uploaded file.
-BACKUP_CHANNEL = os.getenv("BACKUP_CHANNEL", "").strip()
-BACKUP_HOURS = float(os.getenv("BACKUP_HOURS", "24") or 0)     # 0 = no timed backup
-STORAGE_CHANNEL = STORAGE_CHANNEL or BACKUP_CHANNEL
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing in .env")
@@ -70,13 +77,29 @@ logging.basicConfig(
     level=logging.INFO,
 )
 log = logging.getLogger("anime-bot")
-logging.getLogger("httpx").setLevel(logging.WARNING)  # its URLs contain the token
 
 # Conversation states
 (TITLE_EN, KIND, CHANNEL, TITLE_JP, SEASON, EPISODE, RATING, AUDIO, QUALITY,
  POSTER, FQUAL, FILE, AQID) = range(13)
 
 HTML = ParseMode.HTML
+
+# Works on old and new python-telegram-bot versions: no link preview in list posts.
+try:
+    from telegram import LinkPreviewOptions
+    NO_PREVIEW = {"link_preview_options": LinkPreviewOptions(is_disabled=True)}
+except ImportError:
+    NO_PREVIEW = {"disable_web_page_preview": True}
+
+
+def anime_list_url():
+    """Link of the Anime List channel for the button under main-channel posts ('' if unknown)."""
+    v = ANIME_LIST_URL or ANIME_LIST_CHANNEL
+    if v.startswith("http"):
+        return v
+    if v.startswith("@"):
+        return "https://t.me/" + v[1:]
+    return ""
 
 
 def chat_ref(x):
@@ -97,7 +120,6 @@ def db():
 
 
 def init_db():
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     conn = db()
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS users (
@@ -117,7 +139,6 @@ def init_db():
         audio TEXT,
         quality TEXT,
         poster_file_id TEXT,
-        poster_thumb_file_id TEXT,
         media_file_id TEXT NOT NULL,
         media_type TEXT NOT NULL,
         created_at TEXT NOT NULL
@@ -171,8 +192,6 @@ def init_db():
         conn.execute("ALTER TABLE anime ADD COLUMN kind TEXT")
     if "channel_post_id" not in acols:
         conn.execute("ALTER TABLE anime ADD COLUMN channel_post_id INTEGER")
-    if "poster_thumb_file_id" not in acols:
-        conn.execute("ALTER TABLE anime ADD COLUMN poster_thumb_file_id TEXT")
     # Migrate old single-file records into the new table
     conn.execute("""
         INSERT INTO anime_files(anime_id, label, file_id, media_type)
@@ -336,15 +355,26 @@ def join_keyboard(anime_id):
 
 
 def admin_keyboard():
+    """Inline dashboard for the bot's real, implemented admin tools."""
     return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("➕ Add Anime", callback_data="admin:add"),
-            InlineKeyboardButton("📚 Library", callback_data="admin:list"),
-        ],
-        [
-            InlineKeyboardButton("🎞 Add Quality", callback_data="admin:addquality"),
-            InlineKeyboardButton("📊 Stats", callback_data="admin:stats"),
-        ],
+        [InlineKeyboardButton("➕ Add Anime", callback_data="admin:add"),
+         InlineKeyboardButton("📚 Anime Library", callback_data="admin:list")],
+        [InlineKeyboardButton("🎞 Add Quality", callback_data="admin:addquality"),
+         InlineKeyboardButton("📊 Statistics", callback_data="admin:stats")],
+        [InlineKeyboardButton("👤 Users", callback_data="admin:users"),
+         InlineKeyboardButton("📢 Channels", callback_data="admin:channels")],
+        [InlineKeyboardButton("🗄 Backup Database", callback_data="admin:backup"),
+         InlineKeyboardButton("📣 Broadcast", callback_data="admin:broadcast")],
+    ])
+
+
+def broadcast_target_keyboard():
+    """Choose whether a broadcast goes to users or configured Telegram channels."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("👤 All Users", callback_data="admin:btarget:users")],
+        [InlineKeyboardButton("📢 Main Channel", callback_data="admin:btarget:main")],
+        [InlineKeyboardButton("📣 All Anime Channels", callback_data="admin:btarget:channels")],
+        [InlineKeyboardButton("❌ Cancel", callback_data="admin:broadcast_cancel")],
     ])
 
 
@@ -409,7 +439,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Open a post in our channel and tap <b>📥 Download</b> — "
         "then pick your quality and the file will arrive here.",
         parse_mode=HTML,
-        reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+        reply_markup=admin_reply_keyboard() if is_admin(update.effective_user.id) else (InlineKeyboardMarkup(rows) if rows else None),
     )
 
 
@@ -561,21 +591,20 @@ async def deliver(context, chat_id, user_id, f):
         )
     bot = context.bot
     try:
-        send = bot.send_video if f["media_type"] == "video" else bot.send_document
-        sent = await send(chat_id, f["file_id"], caption=caption, parse_mode=HTML)
-    except Exception as e:
-        log.warning("Send by file_id failed: %s", e)
         src = f["storage_chat_id"] or STORAGE_CHANNEL
-        try:
-            if not (f["storage_msg_id"] and src):
-                raise
+        if f["storage_msg_id"] and src:
+            # Copy straight from the anime's channel (no "forwarded from" tag).
             sent = await bot.copy_message(chat_id=chat_id, from_chat_id=chat_ref(src),
                                           message_id=f["storage_msg_id"],
                                           caption=caption, parse_mode=HTML)
-        except Exception as retry_error:
-            log.exception("Send media failed: %s", retry_error)
-            await bot.send_message(chat_id, "❌ Could not send the file. Please try again later.")
-            return
+        elif f["media_type"] == "video":
+            sent = await bot.send_video(chat_id, f["file_id"], caption=caption, parse_mode=HTML)
+        else:
+            sent = await bot.send_document(chat_id, f["file_id"], caption=caption, parse_mode=HTML)
+    except Exception as e:
+        log.exception("Send media failed: %s", e)
+        await bot.send_message(chat_id, "❌ Could not send the file. Please try again later.")
+        return
 
     conn = db()
     conn.execute("INSERT INTO downloads(user_id, anime_id, label, at) VALUES (?,?,?,?)",
@@ -627,18 +656,7 @@ async def delete_worker(app):
             log.warning("Auto-delete sweep failed: %s", e)
 
 
-async def backup_worker(app):
-    while True:
-        await asyncio.sleep(BACKUP_HOURS * 3600)
-        try:
-            await send_backup(app, None, "🗄 Scheduled backup")
-        except Exception as e:
-            log.warning("Scheduled backup failed: %s", e)
-
-
 async def post_init(app):
-    if BACKUP_CHANNEL and BACKUP_HOURS > 0:
-        app.bot_data["backup_worker"] = asyncio.create_task(backup_worker(app))
     if AUTO_DELETE_MINUTES:
         app.bot_data["delete_worker"] = asyncio.create_task(delete_worker(app))
 
@@ -701,8 +719,135 @@ def set_sp(key, **cols):
 
 
 async def refresh_season_list(context, a):
-    """Not used any more: anime channels contain ONLY individual episode posts."""
-    return None
+    """Keep one stylish Anime List post updated in the separate list channel."""
+    if not ANIME_LIST_CHANNEL:
+        return
+
+    conn = db()
+    rows = conn.execute("SELECT * FROM anime ORDER BY id ASC").fetchall()
+    conn.close()
+
+    # One entry per anime + type + season, not one entry per episode.
+    grouped = {}
+    for row in rows:
+        key = skey(row)
+        if key not in grouped:
+            grouped[key] = row
+
+    entries = []
+    chat_cache = {}
+    for key, row in grouped.items():
+        season_post = get_sp(key)
+        if not season_post or not season_post["main_post_id"]:
+            continue
+        main = main_channel_for(row["kind"])
+        if not main:
+            continue
+        try:
+            if main not in chat_cache:
+                chat_cache[main] = await context.bot.get_chat(chat_ref(main))
+            chat = chat_cache[main]
+            if chat.username:
+                post_url = f"https://t.me/{chat.username}/{season_post['main_post_id']}"
+            else:
+                # Private channel message links work only for members with access.
+                internal_id = str(chat.id)
+                if internal_id.startswith("-100"):
+                    post_url = f"https://t.me/c/{internal_id[4:]}/{season_post['main_post_id']}"
+                else:
+                    continue
+        except Exception as exc:
+            log.warning("Could not build main post link for %s: %s", row["title_en"], exc)
+            continue
+        eps = season_episodes(row)
+        nums = [ep_num(e["episode"]) for e in eps if ep_num(e["episode"])]
+        ep_summary = f"EP {min(nums):02d}\u2013{max(nums):02d}" if nums else f"{len(eps)} ep"
+        sn = str(row["season"] or "?")
+        entries.append({
+            "title": row["title_en"],
+            "season": f"S{sn}" if sn[:1].isdigit() else sn,
+            "kind": (row["kind"] or "Anime").upper(),
+            "ep_summary": ep_summary, "url": post_url, "sort_id": row["id"],
+        })
+
+    entries.sort(key=lambda item: item["sort_id"], reverse=True)
+    shown = entries[:96]   # Telegram allows max 100 buttons per message
+
+    lines = [
+        "\u2726 <b>ANIHOLO  \u2022  ANIME LIBRARY</b> \u2726",
+        "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501",
+        f"\U0001F4DA <b>{len(entries)}</b> anime season(s) available",
+        "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501",
+    ]
+    if not shown:
+        lines.append("\u2728 New anime will appear here automatically.")
+    # Full names (clickable) in the text; stop before Telegram's 4096-character limit.
+    used = sum(len(x) + 1 for x in lines) + 200
+    listed = 0
+    for i, item in enumerate(shown, 1):
+        plain = f"{i}. {item['title']} \u00b7 {item['season']} \u00b7 {item['kind']} \u00b7 {item['ep_summary']}"
+        if used + len(plain) + 1 > 3900:
+            break
+        lines.append(
+            f"{i}. <a href=\"{escape(item['url'], quote=True)}\">{escape(item['title'])}</a> "
+            f"\u00b7 {escape(item['season'])} \u00b7 {escape(item['kind'])} \u00b7 {item['ep_summary']}")
+        used += len(plain) + 1
+        listed += 1
+    if shown and listed < len(shown):
+        lines.append(f"\n\u2139\ufe0f Showing {listed} of {len(shown)} names here \u2014 every season is in the buttons below.")
+    if len(entries) > 96:
+        lines.append(f"\u2139\ufe0f Latest 96 of {len(entries)} seasons shown. Older ones are in the Main Channel.")
+    if shown:
+        lines.append("\n\U0001F50E <i>Tap a name or a button to open its Season Post.</i>")
+    text_body = "\n".join(lines)
+
+    # One button per row, so the title has the full width of the screen.
+    buttons = []
+    for item in shown:
+        label = f"\U0001F3AC {item['title']} \u00b7 {item['season']}"
+        if len(label) > 64:
+            label = label[:61] + "\u2026"
+        buttons.append([InlineKeyboardButton(label, url=item["url"])])
+    keyboard = InlineKeyboardMarkup(buttons) if buttons else None
+
+    conn = db()
+    saved = conn.execute("SELECT value FROM settings WHERE key='anime_list_post_id'").fetchone()
+    conn.close()
+    list_post_id = int(saved["value"]) if saved and saved["value"] else None
+    target = chat_ref(ANIME_LIST_CHANNEL)
+    try:
+        if list_post_id:
+            try:
+                await context.bot.edit_message_text(
+                    text_body, chat_id=target, message_id=list_post_id,
+                    parse_mode=HTML, reply_markup=keyboard, **NO_PREVIEW)
+                return   # edited in place: no new post, no new pin
+            except Exception as exc:
+                err = str(exc).lower()
+                if "not modified" in err:
+                    return
+                gone = any(k in err for k in ("message to edit not found", "message can't be edited",
+                                              "message_id_invalid", "message not found"))
+                if not gone:
+                    # Temporary/other problem: keep the existing post, never create duplicates.
+                    log.warning("Anime List edit failed (old post kept): %s", exc)
+                    return
+                log.info("Anime List post was deleted; creating a new one: %s", exc)
+        msg = await context.bot.send_message(
+            chat_id=target, text=text_body, parse_mode=HTML,
+            reply_markup=keyboard, **NO_PREVIEW)
+        conn = db()
+        conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('anime_list_post_id', ?)",
+                     (str(msg.message_id),))
+        conn.commit()
+        conn.close()
+        # Pin only a brand-new post (once). Edits never pin again.
+        try:
+            await context.bot.pin_chat_message(target, msg.message_id, disable_notification=True)
+        except Exception as exc:
+            log.info("Could not pin Anime List post (check bot admin rights): %s", exc)
+    except Exception as exc:
+        log.exception("Anime List channel update failed: %s", exc)
 
 
 def season_caption(a, eps):
@@ -720,7 +865,7 @@ def season_caption(a, eps):
     )
 
 
-async def post_season(context, anime_id, create=True):
+async def post_season(context, anime_id, create=True, refresh_list=True):
     """Main channel: ONE post for the whole season (created or updated).
     Returns a short status text for the admin."""
     a = get_anime(anime_id)
@@ -747,6 +892,8 @@ async def post_season(context, anime_id, create=True):
         else:
             url = curl
     buttons = [[InlineKeyboardButton("📥 Download", url=url)]]
+    if anime_list_url():
+        buttons.append([InlineKeyboardButton("📚 Anime List", url=anime_list_url())])
     if BACKUP_URL:
         buttons.append([InlineKeyboardButton(BACKUP_BUTTON_TEXT, url=BACKUP_URL)])
     kb = InlineKeyboardMarkup(buttons)
@@ -762,9 +909,13 @@ async def post_season(context, anime_id, create=True):
             else:
                 await context.bot.edit_message_text(caption, chat_ref(main), sp["main_post_id"],
                                                     parse_mode=HTML, reply_markup=kb)
+            if refresh_list:
+                await refresh_season_list(context, a)
             return "✅ Full-season post updated in the main channel."
         except Exception as e:
             if "not modified" in str(e).lower():
+                if refresh_list:
+                    await refresh_season_list(context, a)
                 return "✅ Full-season post is already up to date."
             log.info("Season post edit failed: %s", e)
     if not create:
@@ -776,6 +927,8 @@ async def post_season(context, anime_id, create=True):
         msg = await context.bot.send_message(chat_ref(main), caption, parse_mode=HTML,
                                              reply_markup=kb)
     set_sp(key, main_post_id=msg.message_id)
+    if refresh_list:
+        await refresh_season_list(context, a)
     return "✅ Full-season post published in the main channel."
 
 
@@ -823,9 +976,8 @@ async def deleteanime_cmd(update, context):
     n = conn.execute("DELETE FROM anime WHERE id=?", (i,)).rowcount
     conn.commit()
     conn.close()
-    await update.message.reply_text(
-        "✅ Deleted from the database.\nRemember to delete its posts in the channels yourself."
-        if n else "❌ ID not found.")
+    await update.message.reply_text("✅ Deleted from the database." if n else "❌ ID not found.\n"
+                                    "Remember to delete its posts in the channels yourself.")
 
 
 async def fixpost_cmd(update, context):
@@ -853,6 +1005,37 @@ async def fixpost_cmd(update, context):
     await update.message.reply_text(note)
 
 
+async def refreshall_cmd(update, context):
+    """/refreshall -> re-edit EVERY season post in the main channel (adds the Anime List button)
+    and rebuild the Anime List post once."""
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ Admin only.")
+        return
+    conn = db()
+    rows = conn.execute("SELECT * FROM anime ORDER BY id ASC").fetchall()
+    conn.close()
+    latest = {}
+    for r in rows:
+        latest[skey(r)] = r["id"]
+    todo = [(k, i) for k, i in latest.items() if (get_sp(k) or {"main_post_id": None})["main_post_id"]]
+    await update.message.reply_text(f"🔄 Updating {len(todo)} season post(s)… please wait.")
+    ok = bad = 0
+    for key, aid in todo:
+        try:
+            await post_season(context, aid, create=False, refresh_list=False)
+            ok += 1
+        except Exception as e:
+            bad += 1
+            log.warning("refreshall: season %s failed: %s", key, e)
+        await asyncio.sleep(1.5)   # stay under Telegram's flood limits
+    try:
+        await refresh_season_list(context, None)
+    except Exception as e:
+        log.warning("refreshall: list refresh failed: %s", e)
+    await update.message.reply_text(f"✅ Done. Season posts processed: {ok}, failed: {bad}.\n"
+                                    "📚 Anime List updated.")
+
+
 async def postseason_cmd(update, context):
     if not is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ Admin only.")
@@ -870,88 +1053,25 @@ async def postseason_cmd(update, context):
 
 # ───────────────────────── Backup / restore ─────────────────────────
 async def send_backup(context, chat_id, note="🗄 Database backup"):
-    """Send a consistent copy of the database to BACKUP_CHANNEL, else to `chat_id`."""
-    target = chat_id
-    if BACKUP_CHANNEL:
-        try:
-            chat = await context.bot.get_chat(chat_ref(BACKUP_CHANNEL))
-            if chat.username:   # the database holds user data: never post it publicly
-                log.error("BACKUP_CHANNEL is public; backup NOT sent there.")
-            else:
-                target = chat.id
-        except Exception as e:
-            log.error("Cannot open BACKUP_CHANNEL: %s", e)
-    if not target:
-        return None
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = os.path.join(folder, os.path.basename(DB_PATH))
-        src = sqlite3.connect(DB_PATH)
-        dst = sqlite3.connect(tmp)
-        src.backup(dst)
-        dst.close()
-        src.close()
-        with open(tmp, "rb") as fh:
-            await context.bot.send_document(
-                target, fh, filename=os.path.basename(DB_PATH),
-                caption=f"{note} ({now()[:16]} UTC)\nTo restore: send this file to the bot with the caption /restore")
-    return target
+    """Send a consistent copy of the database file to `chat_id` (an admin)."""
+    tmp = os.path.join(tempfile.gettempdir(), os.path.basename(DB_PATH) + ".bak")
+    src = sqlite3.connect(DB_PATH)
+    dst = sqlite3.connect(tmp)
+    src.backup(dst)
+    dst.close()
+    src.close()
+    with open(tmp, "rb") as fh:
+        await context.bot.send_document(
+            chat_id, fh, filename=os.path.basename(DB_PATH),
+            caption=f"{note}\nTo restore: send this file back with the caption /restore")
+    os.remove(tmp)
 
 
 async def backup_cmd(update, context):
     if not is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ Admin only.")
         return
-    target = await send_backup(context, update.effective_user.id)
-    if target != update.effective_user.id:
-        await update.message.reply_text("✅ Backup sent to your backup channel.")
-
-
-HELP_TEXT = (
-    "/admin - admin panel\n/addquality ID - add a quality\n/postseason ID - season post\n"
-    "/fixpost ID - refresh a post\n/deleteanime ID - delete an entry\n"
-    "/forgetchannel Title - forget saved channel\n/backup - backup now\n"
-    "/restore - send the .db file with this caption\n"
-    "/broadcast - reply to a message to send it to all users\n/cancel - stop adding"
-)
-
-
-async def help_cmd(update, context):
-    if is_admin(update.effective_user.id):
-        await update.message.reply_text(HELP_TEXT)
-
-
-async def broadcast_cmd(update, context):
-    if not is_admin(update.effective_user.id):
-        return
-    source = update.message.reply_to_message
-    if not source:
-        await update.message.reply_text("Reply to the message you want to send with /broadcast")
-        return
-    conn = db()
-    ids = [r[0] for r in conn.execute("SELECT user_id FROM users")]
-    conn.close()
-    await update.message.reply_text(f"📣 Sending to {len(ids)} users…")
-    sent = 0
-    for user_id in ids:
-        try:
-            await context.bot.copy_message(user_id, source.chat_id, source.message_id)
-            sent += 1
-        except RetryAfter as e:
-            wait = e.retry_after
-            await asyncio.sleep(getattr(wait, "total_seconds", lambda: wait)() + 1)
-            try:
-                await context.bot.copy_message(user_id, source.chat_id, source.message_id)
-                sent += 1
-            except Exception:
-                pass
-        except Exception:
-            pass   # user blocked the bot
-        await asyncio.sleep(0.05)
-    await update.message.reply_text(f"✅ Sent: {sent}, failed: {len(ids) - sent}")
-
-
-async def on_error(update, context):
-    log.error("Unhandled error", exc_info=context.error)
+    await send_backup(context, update.effective_user.id)
 
 
 async def restore_cmd(update, context):
@@ -978,13 +1098,236 @@ async def restore_cmd(update, context):
             os.remove(tmp)
 
 
+async def broadcast_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Capture any broadcast message (text, photo, video, document, audio, etc.) as a copyable draft."""
+    user, message = update.effective_user, update.effective_message
+    if not user or not message or not is_admin(user.id):
+        return
+    if not context.user_data.get("awaiting_broadcast"):
+        return
+    if message.text and message.text.strip() in ("/cancelbroadcast", "/cancel"):
+        return
+
+    # Store source message identifiers so Telegram can copy the original message,
+    # preserving media, caption, formatting, and supported message types.
+    context.user_data["broadcast_draft"] = {
+        "chat_id": message.chat_id,
+        "message_id": message.message_id,
+    }
+    context.user_data["awaiting_broadcast"] = False
+    target = context.user_data.get("broadcast_target", "users")
+    target_names = {
+        "users": "সব registered user",
+        "main": "Main Channel",
+        "channels": "Main Channel ও সব saved Anime Channel",
+    }
+    target_name = target_names.get(target, "সব registered user")
+
+    # Show a real copy of the submitted message in the admin chat as the preview.
+    try:
+        await context.bot.copy_message(
+            chat_id=user.id,
+            from_chat_id=message.chat_id,
+            message_id=message.message_id,
+        )
+    except Exception as e:
+        context.user_data.pop("broadcast_draft", None)
+        context.user_data["awaiting_broadcast"] = True
+        await message.reply_text(
+            "❌ এই message-এর preview তৈরি করা যায়নি। অন্য message/photo দিয়ে আবার চেষ্টা করো.\n"
+            f"কারণ: {escape(str(e))}", parse_mode=HTML)
+        return
+
+    await context.bot.send_message(
+        chat_id=user.id,
+        text=("📣 <b>Broadcast Preview</b>\n\n"
+              f"Target: <b>{escape(target_name)}</b>\n"
+              "উপরে তোমার পাঠানো message-এর preview দেখো। ঠিক থাকলে Confirm & Send চাপো."),
+        parse_mode=HTML,
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Confirm & Send", callback_data="admin:broadcast_confirm"),
+             InlineKeyboardButton("❌ Cancel", callback_data="admin:broadcast_cancel")]
+        ]),
+    )
+
+
+# ───────────────────────── Admin reply panel ─────────────────────────
+ADMIN_MENU_BUTTONS = {
+    "➕ Add Anime", "📚 Library", "🎞 Add Quality",
+    "📊 Stats", "👤 Users", "📢 Channels",
+    "🗄 Backup", "📣 Broadcast", "🧰 More Tools",
+}
+
+
+def admin_reply_keyboard():
+    """Persistent 3x3 keyboard containing real features already supported by this bot."""
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton("➕ Add Anime"), KeyboardButton("📚 Library"), KeyboardButton("🎞 Add Quality")],
+            [KeyboardButton("📊 Stats"), KeyboardButton("👤 Users"), KeyboardButton("📢 Channels")],
+            [KeyboardButton("🗄 Backup"), KeyboardButton("📣 Broadcast"), KeyboardButton("🧰 More Tools")],
+        ], resize_keyboard=True, is_persistent=True
+    )
+
+
+async def add_entry_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Start the existing Add Anime conversation from a reply-keyboard button."""
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ এই মেনুটি শুধু Admin ব্যবহার করতে পারবেন।")
+        return ConversationHandler.END
+    context.user_data.clear()
+    context.user_data["files"] = []
+    await update.effective_message.reply_text("Send the <b>English title</b>.", parse_mode=HTML)
+    return TITLE_EN
+
+
+async def add_quality_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Start the existing Add Quality conversation from the reply keyboard."""
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ এই মেনুটি শুধু Admin ব্যবহার করতে পারবেন।")
+        return ConversationHandler.END
+    await update.effective_message.reply_text(
+        "Send the <b>Anime ID</b> of the episode (see 📚 Library).", parse_mode=HTML)
+    return AQID
+
+
+async def admin_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Route persistent admin keyboard buttons to existing bot features."""
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not message or not message.text:
+        return
+    choice = message.text.strip()
+    if choice not in ADMIN_MENU_BUTTONS:
+        return
+    if not is_admin(user.id):
+        await message.reply_text("⛔ এই মেনুটি শুধু Admin ব্যবহার করতে পারবেন।")
+        return
+
+    # These two are ConversationHandler entry points; it owns their next messages.
+    if choice in ("➕ Add Anime", "🎞 Add Quality"):
+        return
+
+    if choice == "📚 Library":
+        conn = db()
+        rows = conn.execute("""
+            SELECT a.id, a.title_en, a.season, a.episode,
+                   (SELECT GROUP_CONCAT(label, ', ') FROM anime_files WHERE anime_id=a.id) AS quals
+            FROM anime a ORDER BY a.id DESC LIMIT 30
+        """).fetchall()
+        conn.close()
+        if not rows:
+            await message.reply_text("📚 Library খালি আছে। Add Anime দিয়ে শুরু করো।", reply_markup=admin_reply_keyboard())
+            return
+        lines = [f"<code>{r['id']}</code> — {escape(r['title_en'])} | S{escape(r['season'] or '-')} E{escape(r['episode'] or '-')} | {escape(r['quals'] or '-')}" for r in rows]
+        await message.reply_text("📚 <b>Anime Library</b>\n\n" + "\n".join(lines), parse_mode=HTML, reply_markup=admin_reply_keyboard())
+
+    elif choice in ("📊 Stats", "👤 Users"):
+        conn = db()
+        users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        anime = conn.execute("SELECT COUNT(*) FROM anime").fetchone()[0]
+        downloads = conn.execute("SELECT COUNT(*) FROM downloads").fetchone()[0]
+        recent = conn.execute("SELECT user_id, username, first_name FROM users ORDER BY joined_at DESC LIMIT 15").fetchall() if choice == "👤 Users" else []
+        conn.close()
+        if choice == "📊 Stats":
+            body = f"📊 <b>Bot Statistics</b>\n\n👤 Users: {users}\n🎬 Anime/Episode records: {anime}\n📥 Downloads: {downloads}"
+        else:
+            lines = [f"• {escape(r['first_name'] or 'Unknown')} — <code>{r['user_id']}</code>" + (f" (@{escape(r['username'])})" if r['username'] else "") for r in recent]
+            body = f"👤 <b>User Management</b>\nTotal registered users: <b>{users}</b>\n\n" + ("\n".join(lines) if lines else "এখনো কোনো user নেই।")
+        await message.reply_text(body, parse_mode=HTML, reply_markup=admin_reply_keyboard())
+
+    elif choice == "📢 Channels":
+        conn = db()
+        rows = conn.execute("SELECT title_key, channel_id, channel_url FROM anime_channels ORDER BY title_key LIMIT 30").fetchall()
+        conn.close()
+        lines = [f"• <b>{escape(r['title_key'])}</b> — <code>{escape(r['channel_id'] or '-')}</code>" for r in rows]
+        body = (f"📢 <b>Channel Settings</b>\n\nMain: <code>{escape(POST_CHANNEL or 'not configured')}</code>\nJoin: <code>{escape(JOIN_CHANNEL or 'not configured')}</code>\nStorage: <code>{escape(STORAGE_CHANNEL or 'not configured')}</code>\n\n<b>Saved anime channels</b>\n" + ("\n".join(lines) if lines else "কোনো saved anime channel নেই।") + "\n\nChannel configuration .env ফাইলে থাকে।")
+        await message.reply_text(body, parse_mode=HTML, reply_markup=admin_reply_keyboard())
+
+    elif choice == "🗄 Backup":
+        try:
+            await send_backup(context, user.id, "🗄 Admin Panel database backup")
+            await message.reply_text("✅ Database backup তোমার private chat-এ পাঠানো হয়েছে।", reply_markup=admin_reply_keyboard())
+        except Exception as e:
+            log.exception("Manual backup failed")
+            await message.reply_text("❌ Backup failed: " + escape(str(e)), parse_mode=HTML, reply_markup=admin_reply_keyboard())
+
+    elif choice == "📣 Broadcast":
+        context.user_data.pop("awaiting_broadcast", None)
+        context.user_data.pop("broadcast_draft", None)
+        context.user_data.pop("broadcast_target", None)
+        await message.reply_text(
+            "📣 <b>Broadcast Target নির্বাচন করো</b>\n\n"
+            "👤 All Users — bot-এর registered users-দের private message\n"
+            "📢 Main Channel — POST_CHANNEL-এ পোস্ট\n"
+            "📣 All Anime Channels — main channel ও database-এ saved anime channels-এ পোস্ট\n\n"
+            "Channel-এ পোস্ট করার জন্য bot-কে ওই channel-এর admin হতে হবে এবং post permission থাকতে হবে.",
+            parse_mode=HTML, reply_markup=broadcast_target_keyboard())
+
+    elif choice == "🧰 More Tools":
+        body = (
+            "🧰 <b>More Anime Tools</b>\n\n"
+            "• Next Episode: Library থেকে episode খুলে Next Episode ব্যবহার করো।\n"
+            "• Season post publish/update: <code>/postseason ID</code>\n"
+            "• সব Season post + Anime List একসাথে update: <code>/refreshall</code>\n"
+            "• Episode ও season post refresh: <code>/fixpost ID</code>\n"
+            "• Anime database থেকে delete: <code>/deleteanime ID</code>\n"
+            "• Saved channel ভুলে যেতে: <code>/forgetchannel Anime Title</code>\n"
+            "• Database restore: backup .db file-টি <code>/restore</code> caption দিয়ে পাঠাও।\n"
+            "• Add Quality-এর জন্য 🎞 Add Quality চাপো; নতুন quality যোগ করতে episode ID দাও।"
+        )
+        await message.reply_text(body, parse_mode=HTML, reply_markup=admin_reply_keyboard())
+
+
 # ───────────────────────── Admin ─────────────────────────
+async def cancel_admin_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    context.user_data.pop("awaiting_broadcast", None)
+    context.user_data.pop("broadcast_draft", None)
+    await update.effective_message.reply_text("❌ চলমান admin action বাতিল করা হয়েছে।", reply_markup=admin_reply_keyboard())
+
+
 async def admin_cmd(update, context):
     if not is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ Admin only.")
         return
-    await update.message.reply_text("🛠 <b>Admin Panel</b>", parse_mode=HTML,
-                                    reply_markup=admin_keyboard())
+    await update.message.reply_text(
+        "🛠 <b>Anime Bot Admin Panel</b>\n\n"
+        "নিচের ৯টি বাটন তোমার bot.py-তে থাকা বাস্তব ফিচারগুলোর সঙ্গে যুক্ত।\n"
+        "Anime upload, Next Episode, Quality, Season Post, Download, Backup ও Restore workflow রাখা হয়েছে।",
+        parse_mode=HTML, reply_markup=admin_reply_keyboard())
+    await update.message.reply_text(
+        "🎌 <b>Advanced Management</b> — একই ফিচারের inline shortcut:",
+        parse_mode=HTML, reply_markup=admin_keyboard())
+
+
+async def on_broadcast_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not is_admin(q.from_user.id):
+        await q.answer("Admin only.", show_alert=True)
+        return
+    target = q.data.rsplit(":", 1)[-1]
+    if target not in ("users", "main", "channels"):
+        return
+    if target == "main" and not POST_CHANNEL:
+        await q.message.reply_text("❌ POST_CHANNEL .env-এ সেট করা নেই। আগে Main Channel configure করো.", reply_markup=admin_reply_keyboard())
+        return
+    if target == "channels":
+        conn = db()
+        count = conn.execute("SELECT COUNT(DISTINCT channel_id) FROM anime_channels WHERE channel_id IS NOT NULL AND TRIM(channel_id) != ''").fetchone()[0]
+        conn.close()
+        if not POST_CHANNEL and not count and not any(main_channel_for(k) for k in ("dub", "sub", "dual")):
+            await q.message.reply_text("❌ কোনো channel configure করা নেই। আগে .env বা Anime Channel settings configure করো.", reply_markup=admin_reply_keyboard())
+            return
+    context.user_data["broadcast_target"] = target
+    context.user_data["awaiting_broadcast"] = True
+    context.user_data.pop("broadcast_draft", None)
+    target_name = {"users": "All Users", "main": "Main Channel", "channels": "All Anime Channels"}[target]
+    await q.message.reply_text(
+        f"📣 <b>{target_name} Broadcast</b>\nএখন যে text পাঠাতে চাও সেটি পাঠাও।\nপাঠানোর আগে preview ও confirmation দেখাবে.\n/cancelbroadcast দিয়ে বাতিল করতে পারবে.",
+        parse_mode=HTML, reply_markup=admin_reply_keyboard())
 
 
 async def on_admin(update, context):
@@ -996,7 +1339,127 @@ async def on_admin(update, context):
 
     action = q.data.split(":")[1]
 
-    if action == "list":
+    if action == "users":
+        conn = db()
+        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        recent = conn.execute("SELECT user_id, username, first_name, joined_at FROM users ORDER BY joined_at DESC LIMIT 20").fetchall()
+        conn.close()
+        lines = [f"• {escape(r['first_name'] or 'Unknown')} — <code>{r['user_id']}</code>" +
+                 (f" (@{escape(r['username'])})" if r['username'] else "") for r in recent]
+        await q.message.reply_text(
+            f"👤 <b>User Management</b>\nTotal registered: <b>{total}</b>\n\n" +
+            ("\n".join(lines) if lines else "এখনো কোনো user নেই।"),
+            parse_mode=HTML, reply_markup=admin_keyboard())
+
+    elif action == "channels":
+        conn = db()
+        rows = conn.execute("SELECT title_key, channel_id, channel_url FROM anime_channels ORDER BY title_key LIMIT 40").fetchall()
+        conn.close()
+        configured = [f"• <b>{escape(r['title_key'])}</b>\n  ID: <code>{escape(r['channel_id'] or '-')}</code>\n  URL: {escape(r['channel_url'] or '-')}" for r in rows]
+        await q.message.reply_text(
+            "📢 <b>Channel Management</b>\n\n"
+            f"Main channel: <code>{escape(POST_CHANNEL or 'not configured')}</code>\n"
+            f"Join channel: <code>{escape(JOIN_CHANNEL or 'not configured')}</code>\n"
+            f"Storage channel: <code>{escape(STORAGE_CHANNEL or 'not configured')}</code>\n\n"
+            "<b>Saved anime channels</b>\n" + ("\n".join(configured) if configured else "কোনো saved anime channel নেই।") +
+            "\n\nChannel settings .env-এ থাকে; পরিবর্তনের আগে bot বন্ধ করে .env আপডেট করো।",
+            parse_mode=HTML, reply_markup=admin_keyboard())
+
+    elif action == "backup":
+        try:
+            await send_backup(context, q.from_user.id, "🗄 Admin Panel database backup")
+            await q.message.reply_text("✅ Database backup তোমার private chat-এ পাঠানো হয়েছে.", reply_markup=admin_keyboard())
+        except Exception as e:
+            log.exception("Manual backup failed")
+            await q.message.reply_text("❌ Backup failed: " + escape(str(e)), parse_mode=HTML, reply_markup=admin_keyboard())
+
+    elif action == "broadcast":
+        context.user_data.pop("awaiting_broadcast", None)
+        context.user_data.pop("broadcast_draft", None)
+        context.user_data.pop("broadcast_target", None)
+        await q.message.reply_text(
+            "📣 <b>Broadcast Target নির্বাচন করো</b>\n\n"
+            "👤 All Users — registered users-দের private message\n"
+            "📢 Main Channel — POST_CHANNEL-এ পোস্ট\n"
+            "📣 All Anime Channels — main channel ও saved anime channels-এ পোস্ট\n\n"
+            "Channel-এ পোস্ট করতে bot-কে admin ও post permission দিতে হবে.",
+            parse_mode=HTML, reply_markup=broadcast_target_keyboard())
+
+    elif action == "broadcast_cancel":
+        context.user_data.pop("awaiting_broadcast", None)
+        context.user_data.pop("broadcast_draft", None)
+        context.user_data.pop("broadcast_target", None)
+        await q.edit_message_text("❌ Broadcast বাতিল করা হয়েছে.")
+
+    elif action == "broadcast_confirm":
+        draft = context.user_data.pop("broadcast_draft", None)
+        target = context.user_data.pop("broadcast_target", "users")
+        context.user_data.pop("awaiting_broadcast", None)
+        if not isinstance(draft, dict) or "chat_id" not in draft or "message_id" not in draft:
+            await q.edit_message_text("❌ কোনো broadcast draft পাওয়া যায়নি। আবার /admin থেকে শুরু করো.")
+            return
+
+        source_chat_id = draft["chat_id"]
+        source_message_id = draft["message_id"]
+        await q.edit_message_text("📣 Broadcast পাঠানো হচ্ছে…")
+        sent = failed = 0
+        if target == "users":
+            conn = db()
+            recipients = [row["user_id"] for row in conn.execute("SELECT user_id FROM users").fetchall()]
+            conn.close()
+            for recipient in recipients:
+                try:
+                    await context.bot.copy_message(chat_id=recipient, from_chat_id=source_chat_id, message_id=source_message_id)
+                    sent += 1
+                except Exception as e:
+                    failed += 1
+                    log.info("User broadcast delivery failed for %s: %s", recipient, e)
+                if (sent + failed) % 20 == 0:
+                    await asyncio.sleep(1)
+            target_label = "users"
+        else:
+            recipients = []
+            if target == "main":
+                if POST_CHANNEL:
+                    recipients = [POST_CHANNEL]
+            else:
+                if POST_CHANNEL:
+                    recipients.append(POST_CHANNEL)
+                conn = db()
+                channel_rows = conn.execute(
+                    "SELECT channel_id FROM anime_channels WHERE channel_id IS NOT NULL AND TRIM(channel_id) != ''"
+                ).fetchall()
+                conn.close()
+                recipients.extend(row["channel_id"] for row in channel_rows)
+                # Also include category-specific main channels when configured.
+                for kind in ("dub", "sub", "dual"):
+                    ch = main_channel_for(kind)
+                    if ch:
+                        recipients.append(ch)
+                recipients = list(dict.fromkeys(str(x).strip() for x in recipients if str(x).strip()))
+
+            if not recipients:
+                await context.bot.send_message(
+                    chat_id=q.from_user.id,
+                    text="❌ কোনো channel configured নেই। .env-এ POST_CHANNEL সেট করো, অথবা Anime Channel save করো.",
+                    reply_markup=admin_reply_keyboard())
+                return
+            for recipient in recipients:
+                try:
+                    await context.bot.copy_message(chat_id=chat_ref(recipient), from_chat_id=source_chat_id, message_id=source_message_id)
+                    sent += 1
+                except Exception as e:
+                    failed += 1
+                    log.warning("Channel broadcast failed for %s: %s", recipient, e)
+                await asyncio.sleep(0.1)
+            target_label = "channels"
+
+        await context.bot.send_message(
+            chat_id=q.from_user.id,
+            text=f"✅ Broadcast শেষ।\n🎯 Target: {target_label}\n📨 Sent: {sent}\n⚠️ Failed: {failed}",
+            reply_markup=admin_reply_keyboard())
+
+    elif action == "list":
         conn = db()
         rows = conn.execute("""
             SELECT a.id, a.title_en, a.season, a.episode,
@@ -1053,8 +1516,7 @@ async def next_entry(update, context):
     d.clear()
     d.update(title_en=a["title_en"], title_jp=a["title_jp"] or "-", season=a["season"] or "-",
              rating=a["rating"] or "-", audio=a["audio"] or "-", quality=a["quality"] or "-",
-             poster_file_id=a["poster_file_id"], poster_thumb_file_id=a["poster_thumb_file_id"],
-             channel_id=a["channel_id"],
+             poster_file_id=a["poster_file_id"], channel_id=a["channel_id"],
              channel_url=a["channel_url"], kind=a["kind"], files=[], prefilled=True)
     n = ep_num(a["episode"])
     hint = f" (next: <code>{str(n + 1).zfill(len(a['episode'] or '1'))}</code>)" if n else ""
@@ -1167,11 +1629,8 @@ async def add_season(update, context):
 async def add_episode(update, context):
     context.user_data["episode"] = update.message.text.strip()
     if context.user_data.get("prefilled"):
-        await update.message.reply_text(
-            "Send this episode's <b>poster image</b> to use a different thumbnail.\n"
-            "Send /same to reuse the previous episode's poster, or /skip for no poster.",
-            parse_mode=HTML)
-        return POSTER
+        await ask_fqual(update.message, context)
+        return FQUAL
     await update.message.reply_text("Send <b>Rating</b> (e.g. 8.2/10) or -.", parse_mode=HTML)
     return RATING
 
@@ -1209,10 +1668,8 @@ async def ask_fqual(message, context):
 
 async def add_poster(update, context):
     if update.message.photo:
-        photos = update.message.photo
-        context.user_data["poster_file_id"] = photos[-1].file_id  # best quality for channel post
-        context.user_data["poster_thumb_file_id"] = photos[0].file_id  # small JPEG for file thumbnail
-        await update.message.reply_text("✅ Poster saved. This poster will be used for this episode's file thumbnail.")
+        context.user_data["poster_file_id"] = update.message.photo[-1].file_id
+        await update.message.reply_text("Poster saved.")
         await ask_fqual(update.message, context)
         return FQUAL
     await update.message.reply_text("Please send an image, or /skip.")
@@ -1221,14 +1678,6 @@ async def add_poster(update, context):
 
 async def skip_poster(update, context):
     context.user_data["poster_file_id"] = None
-    context.user_data["poster_thumb_file_id"] = None
-    await ask_fqual(update.message, context)
-    return FQUAL
-
-
-async def reuse_poster(update, context):
-    """Reuse the previous episode's poster when adding the next episode."""
-    await update.message.reply_text("✅ Reusing the previous poster for this episode.")
     await ask_fqual(update.message, context)
     return FQUAL
 
@@ -1408,12 +1857,12 @@ async def finish_add(update, context):
     cur = conn.execute("""
         INSERT INTO anime(
             title_en, title_jp, season, episode, rating, audio, quality,
-            poster_file_id, poster_thumb_file_id, media_file_id, media_type, created_at,
+            poster_file_id, media_file_id, media_type, created_at,
             channel_id, channel_url, kind
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (d["title_en"], d["title_jp"], d["season"], d["episode"], d["rating"],
-          d["audio"], d["quality"], d.get("poster_file_id"), d.get("poster_thumb_file_id"),
-          first_id, first_type, now(), d.get("channel_id"), d.get("channel_url"), d.get("kind")))
+          d["audio"], d["quality"], d.get("poster_file_id"), first_id, first_type, now(),
+          d.get("channel_id"), d.get("channel_url"), d.get("kind")))
     anime_id = cur.lastrowid
     conn.executemany(
         "INSERT INTO anime_files(anime_id, label, file_id, media_type, storage_msg_id, storage_chat_id) VALUES (?,?,?,?,?,?)",
@@ -1462,6 +1911,8 @@ async def finish_add(update, context):
     main_channel = main_channel_for(d.get("kind"))
     if main_channel and POST_EACH_EPISODE:
         buttons = [[InlineKeyboardButton("📥 Download", url=download_url)]]
+        if anime_list_url():
+            buttons.append([InlineKeyboardButton("📚 Anime List", url=anime_list_url())])
         if BACKUP_URL:
             buttons.append([InlineKeyboardButton(BACKUP_BUTTON_TEXT, url=BACKUP_URL)])
         try:
@@ -1521,9 +1972,11 @@ def main():
     text = filters.TEXT & ~filters.COMMAND
     add_conv = ConversationHandler(
         entry_points=[CallbackQueryHandler(add_entry, pattern=r"^admin:add$"),
+                      MessageHandler(filters.Regex(r"^➕ Add Anime$"), add_entry_reply),
                       CallbackQueryHandler(next_entry, pattern=r"^next:\d+$"),
                       CallbackQueryHandler(addq_entry, pattern=r"^addq:\d+$"),
                       CallbackQueryHandler(addq_panel, pattern=r"^admin:addquality$"),
+                      MessageHandler(filters.Regex(r"^🎞 Add Quality$"), add_quality_reply),
                       CommandHandler("addquality", addq_cmd)],
         states={
             TITLE_EN: [MessageHandler(text, add_title_en)],
@@ -1541,7 +1994,6 @@ def main():
             QUALITY: [MessageHandler(text, add_quality)],
             POSTER: [
                 MessageHandler(filters.PHOTO, add_poster),
-                CommandHandler("same", reuse_poster),
                 CommandHandler("skip", skip_poster),
             ],
             FQUAL: [
@@ -1559,11 +2011,12 @@ def main():
         app.add_handler(CommandHandler("search", search_cmd))
         app.add_handler(CommandHandler("latest", latest_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("cancelbroadcast", cancel_admin_action))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, broadcast_message_handler), group=-1)
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, admin_menu_button), group=1)
     app.add_handler(CommandHandler("backup", backup_cmd))
-    app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("broadcast", broadcast_cmd, block=False))
-    app.add_error_handler(on_error)
     app.add_handler(CommandHandler("postseason", postseason_cmd))
+    app.add_handler(CommandHandler("refreshall", refreshall_cmd))
     app.add_handler(CommandHandler("fixpost", fixpost_cmd))
     app.add_handler(CommandHandler("forgetchannel", forgetchannel_cmd))
     app.add_handler(CommandHandler("deleteanime", deleteanime_cmd))
@@ -1574,7 +2027,8 @@ def main():
     app.add_handler(CallbackQueryHandler(on_view, pattern=r"^view:\d+$"))
     app.add_handler(CallbackQueryHandler(on_download, pattern=r"^dl:\d+$"))
     app.add_handler(CallbackQueryHandler(on_quality, pattern=r"^q:\d+$"))
-    app.add_handler(CallbackQueryHandler(on_admin, pattern=r"^admin:(list|stats)$"))
+    app.add_handler(CallbackQueryHandler(on_broadcast_target, pattern=r"^admin:btarget:(users|main|channels)$"))
+    app.add_handler(CallbackQueryHandler(on_admin, pattern=r"^admin:(list|stats|users|channels|backup|broadcast|broadcast_confirm|broadcast_cancel)$"))
 
     log.info("Bot started.")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
