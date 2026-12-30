@@ -2065,6 +2065,15 @@ async def send_backup(context, chat_id, note="🗄 Database backup"):
     target = chat.id if chat else chat_id
     if not target:
         return None
+    if not chat:  # channel-e keno jacche na, seta janabe
+        ref = os.getenv("BACKUP_CHANNEL", "").strip() or STORAGE_CHANNEL
+        try:
+            c = await context.bot.get_chat(chat_ref(ref))
+            reason = f"channel public (@{c.username})" if c.username else "unknown"
+        except Exception as e:
+            reason = str(e)
+        await context.bot.send_message(
+            chat_id, f"⚠️ Channel-e jayni. ID: {ref}, karon: {reason}")
     with tempfile.TemporaryDirectory() as folder:
         tmp = os.path.join(folder, os.path.basename(DB_PATH))
         src = sqlite3.connect(DB_PATH)
