@@ -2036,18 +2036,15 @@ def main():
 
 # === AUTO RESTORE ===
 async def _private_backup_chat(bot):
-    ref = os.getenv("BACKUP_CHANNEL", "").strip()
-    if ref.lower() in ("", "none", "null", "false", "no", "-", "0"):
-        ref = STORAGE_CHANNEL   # আলাদা backup চ্যানেল না থাকলে storage চ্যানেল
-    if not ref:
+    if not STORAGE_CHANNEL:
         return None
     try:
-        chat = await bot.get_chat(chat_ref(ref))
+        chat = await bot.get_chat(chat_ref(STORAGE_CHANNEL))
     except Exception as e:
-        log.error("Cannot open backup/storage channel: %s", e)
+        log.error("Cannot open STORAGE_CHANNEL: %s", e)
         return None
     if chat.username:  # public channel: never put user data there
-        log.error("Backup/storage channel is public; not using it")
+        log.error("STORAGE_CHANNEL is public; not using it for the database")
         return None
     return chat
 
@@ -2065,15 +2062,9 @@ async def send_backup(context, chat_id, note="🗄 Database backup"):
     target = chat.id if chat else chat_id
     if not target:
         return None
-    if not chat:  # channel-e keno jacche na, seta janabe
-        ref = os.getenv("BACKUP_CHANNEL", "").strip() or STORAGE_CHANNEL
-        try:
-            c = await context.bot.get_chat(chat_ref(ref))
-            reason = f"channel public (@{c.username})" if c.username else "unknown"
-        except Exception as e:
-            reason = str(e)
+    if not chat:
         await context.bot.send_message(
-            chat_id, f"⚠️ Channel-e jayni. ID: {ref}, karon: {reason}")
+            chat_id, "⚠️ Storage channel-e jayni. Channel private ar bot admin kina dekhun.")
     with tempfile.TemporaryDirectory() as folder:
         tmp = os.path.join(folder, os.path.basename(DB_PATH))
         src = sqlite3.connect(DB_PATH)
