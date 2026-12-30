@@ -2037,15 +2037,17 @@ def main():
 # === AUTO RESTORE ===
 async def _private_backup_chat(bot):
     ref = os.getenv("BACKUP_CHANNEL", "").strip()
+    if ref.lower() in ("", "none", "null", "false", "no", "-", "0"):
+        ref = STORAGE_CHANNEL   # আলাদা backup চ্যানেল না থাকলে storage চ্যানেল
     if not ref:
         return None
     try:
         chat = await bot.get_chat(chat_ref(ref))
     except Exception as e:
-        log.error("Cannot open BACKUP_CHANNEL: %s", e)
+        log.error("Cannot open backup/storage channel: %s", e)
         return None
     if chat.username:  # public channel: never put user data there
-        log.error("BACKUP_CHANNEL is public; not using it")
+        log.error("Backup/storage channel is public; not using it")
         return None
     return chat
 
